@@ -61,6 +61,9 @@ func migrationModels() []any {
 		&model.ClientGlobalTraffic{},
 		&model.NodePendingReset{},
 		&model.NodePendingClientDelete{},
+		&model.NodeClientReplica{},
+		&model.NodePendingReplicaRetirement{},
+		&model.NodePendingDepletion{},
 		&model.OutboundSubscription{},
 		&model.SubBalancer{},
 		&model.TuicTrafficReceipt{},
@@ -185,6 +188,9 @@ func copyMigrationData(src, dst *gorm.DB) error {
 			totalRows += n
 			log.Printf("  %-32s %d rows", reflect.TypeOf(m).Elem().Name(), n)
 		}
+		if err := installAndBackfillClientInboundIncarnations(tx); err != nil {
+			return err
+		}
 		return restartInboundMoveSequence(tx)
 	})
 	if txErr != nil {
@@ -275,7 +281,7 @@ func copyAllModels(src, dst *gorm.DB) error {
 			return fmt.Errorf("copy %T: %w", m, err)
 		}
 	}
-	return nil
+	return initializeClientInboundIncarnations(dst)
 }
 
 func copyTable(src, dst *gorm.DB, mdl any) (int, error) {
@@ -290,7 +296,8 @@ func copyTable(src, dst *gorm.DB, mdl any) (int, error) {
 	order := strings.Join(stmt.Schema.PrimaryFieldDBNames, ", ")
 	table := stmt.Schema.Table
 	switch mdl.(type) {
-	case *model.NodePendingClientDelete, *model.InboundMoveJob, *model.InboundMoveCheckpoint,
+	case *model.NodePendingClientDelete, *model.NodeClientReplica, *model.NodePendingReplicaRetirement,
+		*model.NodePendingDepletion, *model.InboundMoveJob, *model.InboundMoveCheckpoint,
 		*model.InboundMoveParticipant, *model.InboundMoveParticipantAction, *model.InboundMovePeer:
 		// Older backups can predate these tables; the destination starts empty.
 		tables, err := src.Migrator().GetTables()

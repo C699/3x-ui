@@ -17,11 +17,11 @@ import (
 )
 
 // applyClientRecordMerge merges incoming client-record fields onto row using the
-// same rules everywhere a client record is persisted: scalar quota / lifecycle /
-// subscription fields are applied unconditionally (so clearing them takes
-// effect), while credentials and identifiers are only overwritten when the
-// incoming value is non-empty (so a partial update preserves the stored UUID /
-// password / keys). CreatedAt keeps the earliest known value. Email, UpdatedAt,
+// same rules everywhere a client record is persisted: scalar quota / lifecycle
+// fields are applied unconditionally (so clearing them takes effect), while
+// credentials, identifiers and the subscription id are only overwritten when the
+// incoming value is non-blank (so a partial update or a legacy inbound entry
+// preserves the stored UUID / password / keys / subId). CreatedAt keeps the earliest known value. Email, UpdatedAt,
 // and the Id primary key are intentionally not touched here — callers handle
 // those separately. Shared by SyncInbound (per-inbound persistence) and Update
 // (the no-attached-inbound fallback) so the two paths cannot diverge.
@@ -76,7 +76,11 @@ func applyClientRecordMerge(row *model.ClientRecord, incoming *model.ClientRecor
 	if incoming.ForwardedPorts != "" {
 		row.ForwardedPorts = incoming.ForwardedPorts
 	}
-	row.SubID = incoming.SubID
+	// Create and Update never store a blank subId, so a blank one is a legacy
+	// inbound entry; taking it would cut the client's subscription link.
+	if strings.TrimSpace(incoming.SubID) != "" {
+		row.SubID = incoming.SubID
+	}
 	row.LimitIP = incoming.LimitIP
 	row.TotalGB = incoming.TotalGB
 	row.ExpiryTime = incoming.ExpiryTime
@@ -280,6 +284,45 @@ func (s *ClientService) syncInboundDeltas(tx *gorm.DB, deltas []inboundClientDel
 		return err
 	}
 
+	origin := s.effectiveWriteOrigin()
+	fromNodeSnapshot := node != nil
+	type inboundClientKey struct {
+		inboundID int
+		clientID  int
+	}
+	existingInboundLinks := make(map[inboundClientKey]struct{})
+	if origin == ClientWriteOriginLocalOperator && prune && !fromNodeSnapshot {
+		managedIDs := make([]int, 0)
+		for _, row := range existing {
+			if row.ReplicaOwnerGuid != "" {
+				managedIDs = append(managedIDs, row.Id)
+			}
+		}
+		if len(managedIDs) > 0 {
+			deltaInboundIDs := make([]int, 0, len(deltas))
+			for i := range deltas {
+				deltaInboundIDs = append(deltaInboundIDs, deltas[i].inboundId)
+			}
+			for _, ibBatch := range chunkInts(uniqueInts(deltaInboundIDs), sqlInChunk) {
+				for _, cidBatch := range chunkInts(uniqueInts(managedIDs), sqlInChunk) {
+					var links []struct {
+						InboundId int
+						ClientId  int
+					}
+					if err := tx.Model(&model.ClientInbound{}).
+						Select("inbound_id, client_id").
+						Where("inbound_id IN ? AND client_id IN ?", ibBatch, cidBatch).
+						Find(&links).Error; err != nil {
+						return err
+					}
+					for _, link := range links {
+						existingInboundLinks[inboundClientKey{inboundID: link.InboundId, clientID: link.ClientId}] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
 	idByEmail := make(map[string]int, len(emails))
 	beforeByEmail := make(map[string]model.ClientRecord, len(existing))
 	for em, row := range existing {
@@ -313,6 +356,7 @@ func (s *ClientService) syncInboundDeltas(tx *gorm.DB, deltas []inboundClientDel
 				ownsDevices = ownsDevices || owner.devices.inboundID == 0
 				if prev, dup := pending[email]; !dup {
 					keepTunnelOwnedFields(incoming, &model.ClientRecord{}, ownsPeer, ownsDevices)
+					stampNewClientProvenance(incoming, origin, s.MasterGuid, fromNodeSnapshot)
 					pending[email] = incoming
 					toCreate = append(toCreate, incoming)
 				} else {
@@ -330,6 +374,8 @@ func (s *ClientService) syncInboundDeltas(tx *gorm.DB, deltas []inboundClientDel
 			}
 			applyClientRecordMerge(row, incoming)
 			keepLinkOwnedFields(row, &stepBefore, ownsPeer, ownsDevices)
+			_, alreadyAttached := existingInboundLinks[inboundClientKey{inboundID: ibID, clientID: row.Id}]
+			transitionExistingClientProvenance(row, beforeByEmail[email], origin, s.MasterGuid, fromNodeSnapshot, !prune, prune && !alreadyAttached)
 			row.UpdatedAt = max(incoming.UpdatedAt, row.UpdatedAt)
 
 			idByEmail[email] = row.Id
@@ -419,7 +465,7 @@ func (s *ClientService) syncInboundDeltas(tx *gorm.DB, deltas []inboundClientDel
 		}
 	}
 
-	relinked, detached, err := s.reconcileInboundLinksBatch(tx, specs, allWantedIDs, prune)
+	relinked, detached, err := s.reconcileInboundLinksBatch(tx, specs, allWantedIDs, prune, node == nil)
 	if err != nil {
 		return err
 	}
@@ -479,19 +525,18 @@ func checkTuicDuplicateUUIDs(tx *gorm.DB, inboundIDs, clientIDs []int, anyTUIC b
 		affectedIDs = append(affectedIDs, id)
 	}
 	for _, ids := range chunkInts(affectedIDs, sqlInChunk) {
-		var duplicates int64
-		err := tx.Raw(`SELECT COUNT(*) FROM (
-            SELECT ci.inbound_id, LOWER(c.uuid) FROM clients c
+		var duplicateInbound int
+		err := tx.Raw(`SELECT ci.inbound_id FROM clients c
             JOIN client_inbounds ci ON ci.client_id = c.id
             JOIN inbounds i ON i.id = ci.inbound_id
             WHERE i.protocol = ? AND c.uuid <> '' AND ci.inbound_id IN ?
             GROUP BY ci.inbound_id, LOWER(c.uuid) HAVING COUNT(*) > 1
-        ) AS duplicate_uuids`, model.TUIC, ids).Scan(&duplicates).Error
+            ORDER BY ci.inbound_id LIMIT 1`, model.TUIC, ids).Scan(&duplicateInbound).Error
 		if err != nil {
 			return err
 		}
-		if duplicates > 0 {
-			return fmt.Errorf("TUIC: duplicate client UUID within inbound")
+		if duplicateInbound != 0 {
+			return &inboundClientValidationError{duplicateInbound, errTuicDuplicateUUID}
 		}
 	}
 	return nil
@@ -499,7 +544,7 @@ func checkTuicDuplicateUUIDs(tx *gorm.DB, inboundIDs, clientIDs []int, anyTUIC b
 
 // reconcileInboundLinksBatch writes only the client_inbounds rows that differ across
 // one or many inbounds. Only single-inbound full sync (prune=true) drops absent links.
-func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundLinkSpec, allWantedIDs []int, prune bool) (relinked, detached []int, err error) {
+func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundLinkSpec, allWantedIDs []int, prune, authoritative bool) (relinked, detached []int, err error) {
 	if len(specs) == 0 {
 		return nil, nil, nil
 	}
@@ -542,7 +587,13 @@ func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundL
 	}
 
 	detachIDByEmail := make(map[string]int, len(detachEmailsAll))
+	type detachLinkKey struct {
+		inboundID int
+		clientID  int
+	}
+	linkedForDetach := make(map[detachLinkKey]struct{})
 	if len(detachEmailsAll) > 0 {
+		detachIDs := make([]int, 0, len(detachEmailsAll))
 		for _, batch := range chunkStrings(detachEmailsAll, sqlInChunk) {
 			var rows []struct {
 				Id    int
@@ -553,6 +604,26 @@ func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundL
 			}
 			for _, r := range rows {
 				detachIDByEmail[r.Email] = r.Id
+				detachIDs = append(detachIDs, r.Id)
+			}
+		}
+		if !prune && len(detachIDs) > 0 {
+			for _, ibBatch := range chunkInts(uniqueIbIDs, sqlInChunk) {
+				for _, cidBatch := range chunkInts(uniqueInts(detachIDs), sqlInChunk) {
+					var existingLinks []struct {
+						InboundId int
+						ClientId  int
+					}
+					if err := tx.Model(&model.ClientInbound{}).
+						Select("inbound_id, client_id").
+						Where("inbound_id IN ? AND client_id IN ?", ibBatch, cidBatch).
+						Find(&existingLinks).Error; err != nil {
+						return nil, nil, err
+					}
+					for _, link := range existingLinks {
+						linkedForDetach[detachLinkKey{inboundID: link.InboundId, clientID: link.ClientId}] = struct{}{}
+					}
+				}
 			}
 		}
 	}
@@ -563,6 +634,7 @@ func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundL
 	}
 
 	toDeleteByIb := make(map[int][]int)
+	detachedByNode := make(map[int][]int)
 	toUpdateByFlow := make(map[string]map[int][]int)
 	toInsert := make([]model.ClientInbound, 0, len(allWantedIDs))
 	reattachedByNode := make(map[int][]int)
@@ -595,12 +667,23 @@ func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundL
 		for _, em := range sp.detachEmails {
 			if id, ok := detachIDByEmail[em]; ok {
 				if _, keep := sp.wantedFlow[id]; !keep {
-					delIDs = append(delIDs, id)
+					linked := false
+					if prune {
+						_, linked = have[id]
+					} else {
+						_, linked = linkedForDetach[detachLinkKey{inboundID: sp.inboundId, clientID: id}]
+					}
+					if linked {
+						delIDs = append(delIDs, id)
+					}
 				}
 			}
 		}
 		if len(delIDs) > 0 {
 			toDeleteByIb[sp.inboundId] = append(toDeleteByIb[sp.inboundId], delIDs...)
+			if sp.nodeID != nil {
+				detachedByNode[*sp.nodeID] = append(detachedByNode[*sp.nodeID], delIDs...)
+			}
 			allDeleted = append(allDeleted, delIDs...)
 			allRelinked = append(allRelinked, delIDs...)
 		}
@@ -660,6 +743,18 @@ func (s *ClientService) reconcileInboundLinksBatch(tx *gorm.DB, specs []inboundL
 					return nil, nil, err
 				}
 			}
+		}
+		if authoritative {
+			for nodeID, reattached := range reattachedByNode {
+				if err := database.ClearFormerPeerReplicasTx(tx, nodeID, reattached); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+	for nodeID, cids := range detachedByNode {
+		if err := database.CaptureFormerPeerReplicasTx(tx, nodeID, cids); err != nil {
+			return nil, nil, err
 		}
 	}
 
@@ -829,11 +924,30 @@ func (s *ClientService) DetachInbound(tx *gorm.DB, inboundId int) error {
 	if tx == nil {
 		return runSerializedTx(func(tx *gorm.DB) error { return s.DetachInbound(tx, inboundId) })
 	}
+	var ib model.Inbound
+	var nodeID int
+	if err := tx.Select("node_id").Where("id = ?", inboundId).Take(&ib).Error; err == nil && ib.NodeID != nil {
+		nodeID = *ib.NodeID
+	} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	var detachedIDs []int
+	if nodeID > 0 {
+		if err := tx.Model(&model.ClientInbound{}).Where("inbound_id = ?", inboundId).Pluck("client_id", &detachedIDs).Error; err != nil {
+			return err
+		}
+	}
 	linked := tx.Model(&model.ClientInbound{}).Select("client_id").Where("inbound_id = ?", inboundId)
 	if err := clearAttachedSyncOrphanMarks(tx.Model(&model.ClientRecord{}).Where("id IN (?)", linked)); err != nil {
 		return err
 	}
-	return tx.Where("inbound_id = ?", inboundId).Delete(&model.ClientInbound{}).Error
+	if err := tx.Where("inbound_id = ?", inboundId).Delete(&model.ClientInbound{}).Error; err != nil {
+		return err
+	}
+	if nodeID > 0 && len(detachedIDs) > 0 {
+		return database.CaptureFormerPeerReplicasTx(tx, nodeID, detachedIDs)
+	}
+	return nil
 }
 
 type clientStatsIdentity struct {
@@ -842,11 +956,15 @@ type clientStatsIdentity struct {
 	SubID string
 }
 
-func (s *ClientService) listStatsIdentitiesForInbounds(tx *gorm.DB, inboundIDs []int) (map[int][]clientStatsIdentity, error) {
+func (s *ClientService) listStatsIdentitiesForInbounds(tx *gorm.DB, inboundIDs []int, emailOnly ...bool) (map[int][]clientStatsIdentity, error) {
 	if tx == nil {
 		tx = database.GetDB()
 	}
 	out := make(map[int][]clientStatsIdentity)
+	projection := "client_inbounds.inbound_id, clients.email"
+	if len(emailOnly) == 0 || !emailOnly[0] {
+		projection += ", clients.uuid, clients.sub_id"
+	}
 	for _, batch := range chunkInts(uniqueInts(inboundIDs), sqlInChunk) {
 		var rows []struct {
 			InboundID int    `gorm:"column:inbound_id"`
@@ -855,7 +973,7 @@ func (s *ClientService) listStatsIdentitiesForInbounds(tx *gorm.DB, inboundIDs [
 			SubID     string `gorm:"column:sub_id"`
 		}
 		err := tx.Table("clients").
-			Select("client_inbounds.inbound_id, clients.uuid, clients.email, clients.sub_id").
+			Select(projection).
 			Joins("JOIN client_inbounds ON client_inbounds.client_id = clients.id").
 			Where("client_inbounds.inbound_id IN ?", batch).
 			Order("client_inbounds.inbound_id ASC, clients.id ASC").
@@ -938,6 +1056,16 @@ func (s *ClientService) ListForInboundBySubId(tx *gorm.DB, inboundId int, subId 
 	return out, nil
 }
 
+type inboundClientValidationError struct {
+	inboundID int
+	cause     error
+}
+
+func (e *inboundClientValidationError) Error() string { return e.cause.Error() }
+func (e *inboundClientValidationError) Unwrap() error { return e.cause }
+
+var errTuicDuplicateUUID = errors.New("TUIC: duplicate client UUID within inbound")
+
 // validateProtocolClients runs inside the write every path linking clients to an inbound
 // shares, so a client the protocol's core config would refuse never reaches it.
 func (s *ClientService) validateProtocolClients(tx *gorm.DB, protocol model.Protocol, inboundID int, changed []model.Client, detached []string, prune bool) error {
@@ -945,7 +1073,9 @@ func (s *ClientService) validateProtocolClients(tx *gorm.DB, protocol model.Prot
 	case model.TUIC:
 		return s.validateTuicIdentities(tx, inboundID, changed, detached, prune)
 	case model.MASQUE:
-		return validateMasqueEmails(changed)
+		if err := validateMasqueEmails(changed); err != nil {
+			return &inboundClientValidationError{inboundID, err}
+		}
 	}
 	return nil
 }
@@ -988,10 +1118,10 @@ func (s *ClientService) validateTuicIdentities(tx *gorm.DB, inboundID int, chang
 		}
 		id, err := uuid.Parse(client.ID)
 		if err != nil {
-			return fmt.Errorf("TUIC: invalid client UUID")
+			return &inboundClientValidationError{inboundID, errors.New("TUIC: invalid client UUID")}
 		}
 		if email, exists := seen[id]; exists && email != client.Email {
-			return fmt.Errorf("TUIC: duplicate client UUID within inbound")
+			return &inboundClientValidationError{inboundID, errTuicDuplicateUUID}
 		}
 		seen[id] = client.Email
 	}

@@ -37,7 +37,8 @@ func TestMigrateData_CompositeKeyTableLargerThanBatch(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	for _, m := range migrationModels() {
-		if _, pending := m.(*model.NodePendingClientDelete); pending {
+		switch m.(type) {
+		case *model.NodePendingClientDelete, *model.NodePendingDepletion:
 			continue
 		}
 		if err := src.AutoMigrate(m); err != nil {
@@ -76,8 +77,14 @@ func TestMigrateData_CompositeKeyTableLargerThanBatch(t *testing.T) {
 	if got != n {
 		t.Fatalf("client_inbounds rows = %d, want %d", got, n)
 	}
+	if err := dst.Model(&model.ClientInbound{}).Where("incarnation <> ''").Distinct("incarnation").Count(&got).Error; err != nil || got != n {
+		t.Fatalf("destination membership identities = %d, want %d distinct nonempty identities (%v)", got, n, err)
+	}
 	if err := dst.Model(&model.NodePendingClientDelete{}).Count(&got).Error; err != nil || got != 0 {
 		t.Fatalf("migrated pending delete rows = %d, want 0 (%v)", got, err)
+	}
+	if err := dst.Model(&model.NodePendingDepletion{}).Count(&got).Error; err != nil || got != 0 {
+		t.Fatalf("migrated depletion rows = %d, want 0 (%v)", got, err)
 	}
 }
 
